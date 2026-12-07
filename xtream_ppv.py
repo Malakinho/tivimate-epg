@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 
 def current_ppv_rows(secret_url: str, known_ppv_category_ids=None, named_category_ids=None,
                      always_category_ids=None, always_names=None, legacy_ids=None,
-                     previous_bindings=None):
+                     previous_bindings=None, inventory_out=None):
     parsed = urlsplit(secret_url.strip())
     query = parse_qs(parsed.query, keep_blank_values=True)
     username = query.get("username", [""])[0]
@@ -103,6 +103,12 @@ def current_ppv_rows(secret_url: str, known_ppv_category_ids=None, named_categor
         category_name = category_names.get(category_id, "")
         if not title or not stream_id:
             continue
+        # The complete live inventory is used only in memory to prevent
+        # accidental deletion of schedules for newly added playlist channels.
+        if inventory_out is not None:
+            inventory_out.append({"name": title, "category_id": category_id,
+                                  "category": category_name,
+                                  "epg_channel_id": str(channel.get("epg_channel_id") or "").strip()})
         is_ppv = bool(PPV_LABEL.search(title)
                       or category_id in current_ppv_ids
                       or (category_id in known and category_id not in category_names))

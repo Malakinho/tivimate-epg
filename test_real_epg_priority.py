@@ -9,7 +9,8 @@ from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
 from build import (clean_name, id_valid, market_of, Feed, inspect_feed,
-                   add_targeted_gap_aliases, gap_programme_element, compact_xmltv)
+                   add_targeted_gap_aliases, gap_programme_element, compact_xmltv,
+                   unmatched_guide_ids)
 from dashboard_data import make_dashboard
 from name_matching import compact_index
 from provider_epg import emit_provider_programmes
@@ -348,6 +349,43 @@ class LosslessCompactionTests(unittest.TestCase):
             self.assertEqual(
                 {ET.tostring(x) .strip() for x in result.findall("programme")},
                 {ET.tostring(ET.fromstring(x)).strip() for x in (a, b, c, d)})
+
+
+class PlaylistPruningTests(unittest.TestCase):
+    def test_inventory_and_manual_ids_protected(self):
+        channels = {cid: SimpleNamespace(id=cid, names=(name,), norm_names={clean_name(name)})
+                    for cid, name in (("zdf.de","ZDF"),("new.gr","New Greek"),
+                                      ("manual.de","Manual"),("unused.de","Unused"),
+                                      ("alias.de","Alias"),("zdfinfo.de","ZDFinfo"))}
+        rows = [{"name":"DE: ZDF HD","epg_channel_id":""},
+                {"name":"GR: NEW GREEK FHD","epg_channel_id":""},
+                {"name":"Some variant","epg_channel_id":"alias.de"}]
+        self.assertEqual(unmatched_guide_ids(channels, rows, {"manual.de"}, False), set())
+        self.assertEqual(unmatched_guide_ids(channels, rows, {"manual.de"}, True),
+                         {"unused.de","zdfinfo.de"})
+
+    def test_prune_only_requested_ids_and_valid_old_programmes(self):
+        import gzip
+        from datetime import datetime, timezone
+        now = datetime(2026,12,4,12,tzinfo=timezone.utc)
+        old = '<programme channel="a" start="20261204100000 +0000" stop="20261204110000 +0000"><title>Old</title></programme>'
+        current = old.replace("20261204","20261207").replace("Old","Current")
+        malformed = old.replace('stop="20261204110000 +0000"', 'stop="bad"').replace("Old","Unknown")
+        unused = current.replace('channel="a"', 'channel="unused"')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"guide.gz"
+            doc = '<tv><channel id="a"><display-name>A</display-name></channel><channel id="unused"><display-name>Unused</display-name></channel>'+old*40+current+malformed+unused*40+'</tv>'
+            with gzip.open(path,"wb") as out:
+                out.write(doc.encode())
+            stats = compact_xmltv(path, remove_ids={"unused"}, history_cutoff=now)
+            self.assertTrue(stats["applied"])
+            self.assertEqual(stats["unmatched_channels_removed"],1)
+            self.assertEqual(stats["unmatched_programmes_removed"],40)
+            self.assertEqual(stats["programmes_older_than_3_days_removed"],40)
+            with gzip.open(path,"rb") as f:
+                result=ET.parse(f).getroot()
+            self.assertEqual([x.get("id") for x in result.findall("channel")],["a"])
+            self.assertEqual({x.findtext("title") for x in result.findall("programme")},{"Current","Unknown"})
 
 
 if __name__ == "__main__":

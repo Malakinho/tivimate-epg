@@ -572,19 +572,61 @@ def extend_always_on_categories(always_on_rows: list[dict], input_rows: list[dic
     return result
 
 
-def compact_xmltv(path: Path) -> dict:
+def unmatched_guide_ids(by_id, rows, protected_ids, live_inventory_complete):
+    """Only prune canonical IDs with no known playlist identity.
+
+    Match every source display-name conservatively (including whitespace,
+    Greek rebranding and exact provider IDs). Preserve any actual mapping,
+    historical/manual known ID and aliases supplied by the caller. If live
+    inventory could not be verified, do not prune any channel.
+    """
+    if not live_inventory_complete:
+        return set()
+    def keys(name):
+        key = clean_name(name)
+        return {k.replace(" ", "") for k in {key} | greek_rebrand_names(key) if k}
+    names = set()
+    protected = {str(x).strip().casefold() for x in protected_ids if x}
+    for row in rows:
+        names.update(keys(str(row.get("name") or "")))
+        pid = str(row.get("epg_channel_id") or "").strip()
+        if id_valid(pid):
+            protected.add(pid.casefold())
+    result = set()
+    for channel in by_id.values():
+        cid = channel.id.casefold()
+        if cid in protected or cid.startswith(("personal.", "ppv.", "always.", "named.")):
+            continue
+        if not channel.names:
+            continue
+        source_keys = set()
+        for name in (*channel.names, *channel.norm_names):
+            source_keys.update(keys(name))
+        # Also compare the station-like part of the EPG ID, e.g. ZDFneo.de.
+        source_keys.update(keys(re.sub(r"\.[a-z]{2,3}$", "", channel.id, flags=re.I)))
+        if not source_keys or source_keys & names:
+            continue
+        result.add(cid)
+    return result
+
+
+def compact_xmltv(path: Path, *, remove_ids=None, history_cutoff=None) -> dict:
     """Lossless guide cleanup: keep all distinct records and all channel IDs.
 
-    Deduplicate only byte-identical XML programme elements (including their
-    destination channel, times and complete metadata). Never merge different
-    IDs, competing entries, distinct descriptions or any time windows.
-    Preserve the old valid file if stronger compression does not reduce size.
+    Deduplicate byte-identical programmes. When explicitly requested,
+    remove only the caller's verified unmatched IDs and programmes whose
+    valid stop time is strictly before the history cutoff. Keep unknown
+    stop times and all distinct metadata on retained programmes.
     """
     before = path.stat().st_size
     candidate = path.with_name(path.name + ".compact")
     seen = set()
     original_count = unique_count = channel_count = 0
     original_xml_bytes = compact_xml_bytes = 0
+    remove_ids = {x.casefold() for x in (remove_ids or ())}
+    removed_channels = removed_unmatched = removed_history = duplicates = 0
+    removed_ids_seen = set()
+    before_active, after_active = set(), set()
     try:
         with gzip.open(path, "rb") as source, candidate.open("wb") as raw:
             with gzip.GzipFile(fileobj=raw, mode="wb", filename="epg.xml", compresslevel=9, mtime=0) as out:
@@ -617,16 +659,34 @@ def compact_xmltv(path: Path) -> dict:
                         data = ET.tostring(elem, encoding="utf-8")
                         if elem.tag == "programme":
                             original_count += 1
-                            # SHA-256 across the entire serialized record; same
-                            # title at another time or on another ID is distinct.
-                            digest = hashlib.sha256(data).digest()
-                            if digest not in seen:
-                                seen.add(digest)
-                                write(data + b"\n")
-                                unique_count += 1
+                            cid = (elem.get("channel") or "").casefold()
+                            stop = gap_timestamp(elem.get("stop"))
+                            start = gap_timestamp(elem.get("start"))
+                            # Never remove malformed/ambiguous times as history.
+                            old = bool(history_cutoff is not None and stop is not None
+                                       and start is not None and start < stop and stop < history_cutoff)
+                            if cid in remove_ids:
+                                removed_unmatched += 1
+                            elif old:
+                                removed_history += 1
+                            else:
+                                before_active.add(cid)
+                                digest = hashlib.sha256(data).digest()
+                                if digest not in seen:
+                                    seen.add(digest)
+                                    write(data + b"\n")
+                                    unique_count += 1
+                                    after_active.add(cid)
+                                else:
+                                    duplicates += 1
                         else:
-                            channel_count += 1
-                            write(data + b"\n")
+                            cid = (elem.get("id") or "").casefold()
+                            if cid in remove_ids:
+                                removed_channels += 1
+                                removed_ids_seen.add(cid)
+                            else:
+                                channel_count += 1
+                                write(data + b"\n")
                         stack[0].remove(elem)
                     elif len(stack) == 1:
                         if elem.text and elem.text.strip():
@@ -650,7 +710,9 @@ def compact_xmltv(path: Path) -> dict:
                     actual_channels += elem.tag == "channel"
                     actual_programmes += elem.tag == "programme"
                     root.clear()
-        if (actual_channels, actual_programmes) != (channel_count, unique_count):
+        if ((actual_channels, actual_programmes) != (channel_count, unique_count)
+                or before_active != after_active
+                or original_count != unique_count + removed_unmatched + removed_history + duplicates):
             raise ValueError("Compaction verification failed")
         applied = after <= before and compact_xml_bytes <= original_xml_bytes
         if applied:
@@ -661,8 +723,12 @@ def compact_xmltv(path: Path) -> dict:
             "compressed_bytes_after": after if applied else before,
             "xml_bytes_before": original_xml_bytes,
             "xml_bytes_after": compact_xml_bytes if applied else original_xml_bytes,
-            "exact_duplicate_programmes_removed": original_count - unique_count if applied else 0,
-            "channels_preserved": channel_count,
+            "exact_duplicate_programmes_removed": duplicates if applied else 0,
+            "unmatched_channels_removed": removed_channels if applied else 0,
+            "unmatched_unique_ids_removed": len(removed_ids_seen) if applied else 0,
+            "unmatched_programmes_removed": removed_unmatched if applied else 0,
+            "programmes_older_than_3_days_removed": removed_history if applied else 0,
+            "channels_preserved": channel_count if applied else channel_count + removed_channels,
             "programme_entries_after": unique_count if applied else original_count,
         }
         logging.info("XMLTV lossless compaction: %s", json.dumps(result))
@@ -705,6 +771,7 @@ def build() -> dict:
         always_on_static = extend_always_on_categories([row for row in csv.DictReader(csvfile) if not excluded_us_row(row)],
                                                        full_inventory)
     previous_bindings, previous_aliases = {}, {}
+    live_inventory = []
     if xtream_url:
         previous_bindings, previous_aliases = previous_state()
         legacy_ids = {
@@ -727,6 +794,7 @@ def build() -> dict:
             always_names={(str(row.get("category_id") or ""), row["name"])
                           for row in always_on_static if row.get("name")},
             legacy_ids=legacy_ids, previous_bindings=previous_bindings,
+            inventory_out=live_inventory,
         )
         # Prefer current stream names. Retain old static placeholders only
         # for whole categories missing from the live API so previously
@@ -1121,7 +1189,66 @@ def build() -> dict:
             raise RuntimeError("No programmes written; old EPG kept.")
         # A streaming full parse and independent validation of compaction
         # catch malformed XML before replacing the previously published guide.
-        compaction = compact_xmltv(temporary_out)
+        with (ROOT / "data" / "manual_approvals.json").open("r", encoding="utf-8") as approval_file:
+            manual_approvals = json.load(approval_file).get("approved", [])
+        dashboard = make_dashboard(
+            inventory_path=filtered_inventory_path,
+            output_path=OUT_DIR / "dashboard.json",
+            ppv_rows=ppv_rows,
+            always_on_rows=always_on_rows,
+            named_rows=named_rows,
+            by_id=by_id, by_name=by_name, by_compact=by_compact,
+            aliases=aliases, feeds=feeds,
+            clean_name=clean_name, market_of=market_of, best=best, id_valid=id_valid,
+            live_ppv=bool(xtream_url),
+            live_all_placeholders=bool(xtream_url), named_category_ids=named_ids,
+            static_always_names={r["name"] for r in always_on_static if r.get("name")},
+            provider_fallback_ids=provider_fallback_ids,
+            real_placeholder_ids=real_placeholder_ids,
+            manual_approvals=manual_approvals,
+        )
+        if any(excluded_us_row({"name": row[0], "category": row[1], "category_id": row[2], "region": row[6]})
+               for row in dashboard["rows"]):
+            raise RuntimeError("US channel exclusion verification failed")
+        # A current full playlist inventory is a prerequisite for pruning.
+        # Keep the older inventory as a conservative extra safeguard; partial
+        # provider responses must not remove channels.
+        static_count = sum(bool(r.get("name")) and not str(r["name"]).startswith("##")
+                           for r in original_inventory)
+        live_count = len(live_inventory)
+        live_complete = bool(xtream_url and static_count and live_count >= max(100, static_count * 0.8))
+        protected_ids = set(retained_provider_ids) | set(aliases) | {
+            ch.id for ch in aliases.values()
+        } | {ch.id for ch in public_real.values()} | {
+            str(item.get("id") or "") for item in placeholder_rows
+        } | set(provider_fallback_ids.values()) | {
+            str(item.get("provider_id") or "") for item in manual_approvals
+        } | {str(item.get("id") or "") for item in previous_bindings.values()} | set(previous_aliases.values())
+        for row in dashboard["rows"]:
+            protected_ids.update(s for s in (row[3], row[4]) if id_valid(s))
+        # Also protect previously published named mappings, so manual IDs
+        # that were actually offered in the last dashboard are never pruned.
+        from placeholder_history import _fetch_json
+        previous_dashboard = _fetch_json("dashboard.json", 16 * 1024 * 1024) if xtream_url else None
+        if isinstance(previous_dashboard, dict) and isinstance(previous_dashboard.get("rows"), list):
+            for row in previous_dashboard["rows"]:
+                if isinstance(row, list) and len(row) >= 5:
+                    protected_ids.update(s for s in (row[3], row[4]) if isinstance(s, str) and id_valid(s))
+        else:
+            live_complete = False
+        removable = unmatched_guide_ids(
+            by_id, full_inventory + input_rows + placeholder_rows +
+            [r for r in live_inventory if not excluded_us_row(r)],
+            protected_ids, live_complete)
+        logging.info("Playlist pruning: live=%d static=%d verified=%s candidates=%d",
+                     live_count, static_count, live_complete, len(removable))
+        compaction = compact_xmltv(temporary_out, remove_ids=removable,
+                                   history_cutoff=datetime.now(timezone.utc) - timedelta(days=3))
+        compaction["live_inventory_verified"] = live_complete
+        compaction["live_inventory_rows"] = live_count
+        compaction["unmatched_candidate_ids"] = len(removable)
+        if compaction["applied"]:
+            by_id = {key: ch for key, ch in by_id.items() if key not in removable}
         total_programmes = compaction["programme_entries_after"]
         temporary_out.replace(OUT_DIR / "epg.xml.gz")
         # Run only after a valid XMLTV was generated.
@@ -1161,27 +1288,6 @@ def build() -> dict:
             "match_statistics": dict(metrics),
             "limitations": "Missing or conflicting tvg-id in the provider playlist can require manual TiviMate assignment. Programmes depend on the upstream providers.",
         }
-        with (ROOT / "data" / "manual_approvals.json").open("r", encoding="utf-8") as approval_file:
-            manual_approvals = json.load(approval_file).get("approved", [])
-        dashboard = make_dashboard(
-            inventory_path=filtered_inventory_path,
-            output_path=OUT_DIR / "dashboard.json",
-            ppv_rows=ppv_rows,
-            always_on_rows=always_on_rows,
-            named_rows=named_rows,
-            by_id=by_id, by_name=by_name, by_compact=by_compact,
-            aliases=aliases, feeds=feeds,
-            clean_name=clean_name, market_of=market_of, best=best, id_valid=id_valid,
-            live_ppv=bool(xtream_url),
-            live_all_placeholders=bool(xtream_url), named_category_ids=named_ids,
-            static_always_names={r["name"] for r in always_on_static if r.get("name")},
-            provider_fallback_ids=provider_fallback_ids,
-            real_placeholder_ids=real_placeholder_ids,
-            manual_approvals=manual_approvals,
-        )
-        if any(excluded_us_row({"name": row[0], "category": row[1], "category_id": row[2], "region": row[6]})
-               for row in dashboard["rows"]):
-            raise RuntimeError("US channel exclusion verification failed")
         result["excluded_us_inventory_channels"] = removed_inventory_count
         result["dashboard_us_channels"] = 0
         result["dashboard_channels"] = dashboard["total"]
