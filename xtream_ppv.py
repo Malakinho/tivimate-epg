@@ -16,6 +16,67 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
 
+def parse_m3u_inventory(lines):
+    """Read only live names and EPG IDs, never retain stream URLs."""
+    rows = []
+    pending = None
+    header_seen = False
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if not header_seen:
+            if not line.startswith("#EXTM3U"):
+                raise ValueError("Not an M3U playlist")
+            header_seen = True
+        if line.startswith("#EXTINF:"):
+            # Find the separator comma outside quoted attributes.
+            quoted = False
+            split = None
+            for i, char in enumerate(line):
+                if char == '"':
+                    quoted = not quoted
+                elif char == "," and not quoted:
+                    split = i
+                    break
+            if split is None:
+                pending = None
+                continue
+            attrs = dict((k.lower(), v) for k,v in re.findall(r'([\w-]+)\s*=\s*"([^"]*)"', line[:split]))
+            name = line[split+1:].strip()
+            pending = {"name": name, "epg_channel_id": attrs.get("tvg-id", ""),
+                       "category": attrs.get("group-title", ""),
+                       "category_id": "", "tvg_name": attrs.get("tvg-name", "")}
+        elif not line.startswith("#") and pending is not None:
+            # Explicit VOD paths are not live. Unknown stream formats are
+            # conservatively retained, rather than deleting possible TV.
+            path = urlsplit(line).path.lower()
+            if pending["name"] and not any(p in path for p in ("/movie/", "/series/")):
+                rows.append(pending)
+            pending = None
+    if not header_seen or not rows:
+        raise ValueError("Empty M3U inventory")
+    return rows
+
+
+def fetch_m3u_inventory(secret_url):
+    """Independent authenticated playlist check; never log URLs or credentials."""
+    try:
+        # Bounded streaming; the playlist itself is never written to disk.
+        with urlopen(Request(secret_url, headers={"User-Agent": "Mozilla/5.0",
+                                                 "Accept-Encoding": "identity"}), timeout=120) as response:
+            def lines():
+                size = 0
+                for raw in response:
+                    size += len(raw)
+                    if size > 160 * 1024 * 1024:
+                        raise ValueError("M3U size limit exceeded")
+                    yield raw.decode("utf-8-sig", errors="strict")
+            return parse_m3u_inventory(lines())
+    except Exception:
+        raise RuntimeError("Independent M3U inventory unavailable") from None
+
+
 def current_ppv_rows(secret_url: str, known_ppv_category_ids=None, named_category_ids=None,
                      always_category_ids=None, always_names=None, legacy_ids=None,
                      previous_bindings=None, inventory_out=None):

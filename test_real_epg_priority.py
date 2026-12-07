@@ -10,7 +10,8 @@ from xml.etree import ElementTree as ET
 
 from build import (clean_name, id_valid, market_of, Feed, inspect_feed,
                    add_targeted_gap_aliases, gap_programme_element, compact_xmltv,
-                   unmatched_guide_ids)
+                   unmatched_guide_ids, inventory_verification)
+from xtream_ppv import parse_m3u_inventory
 from dashboard_data import make_dashboard
 from name_matching import compact_index
 from provider_epg import emit_provider_programmes
@@ -352,6 +353,25 @@ class LosslessCompactionTests(unittest.TestCase):
 
 
 class PlaylistPruningTests(unittest.TestCase):
+    def test_compare_non_us_and_independent_m3u_inventory(self):
+        static = [{"name": "DE: Channel "+str(i), "category_id": "9999"} for i in range(120)]
+        us = [{"name": "US: Channel "+str(i), "category_id": "58"} for i in range(500)]
+        self.assertTrue(inventory_verification(static+us, static, static)["verified"])
+        self.assertFalse(inventory_verification(static+us, static, static[:20])["verified"])
+        unrelated = [{"name":"DE: Different "+str(i)} for i in range(120)]
+        self.assertFalse(inventory_verification(static, static, unrelated)["verified"])
+
+    def test_parse_m3u_names_without_stream_urls(self):
+        rows = parse_m3u_inventory([
+            '#EXTM3U', '#EXTINF:-1 tvg-id="A.de" tvg-name="A, HD" group-title="DE",DE: A, HD',
+            'https://example.invalid/live/user/pass/1.ts',
+            '#EXTINF:-1 tvg-id="" group-title="Movies",Movie', 'https://example.invalid/movie/user/pass/2.mp4'])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["name"], "DE: A, HD")
+        self.assertEqual(rows[0]["tvg_name"], "A, HD")
+        self.assertEqual(rows[0]["epg_channel_id"], "A.de")
+        self.assertNotIn("pass", str(rows))
+
     def test_inventory_and_manual_ids_protected(self):
         channels = {cid: SimpleNamespace(id=cid, names=(name,), norm_names={clean_name(name)})
                     for cid, name in (("zdf.de","ZDF"),("new.gr","New Greek"),

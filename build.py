@@ -27,7 +27,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
 
-from xtream_ppv import current_ppv_rows
+from xtream_ppv import current_ppv_rows, fetch_m3u_inventory
 from named_categories import named_category_ids, static_named_rows
 from name_matching import compact_index, matching_candidates
 from real_epg_priority import resolve_placeholder_programmes
@@ -572,6 +572,25 @@ def extend_always_on_categories(always_on_rows: list[dict], input_rows: list[dic
     return result
 
 
+def scoped_inventory(rows):
+    return [r for r in rows if r.get("name") and
+            not str(r["name"]).startswith("##") and not excluded_us_row(r)]
+
+
+def inventory_verification(static_rows, api_rows, m3u_rows):
+    """Compare equivalent non-US scopes, not the historic global inventory."""
+    static, api, m3u = map(scoped_inventory, (static_rows, api_rows, m3u_rows))
+    def names(rows):
+        return {clean_name(str(r["name"])).replace(" ", "") for r in rows} - {""}
+    api_names, m3u_names = names(api), names(m3u)
+    overlap = len(api_names & m3u_names) / max(1, len(api_names))
+    floor = max(100, len(static) * 0.8)
+    verified = bool(static and len(api) >= floor and len(m3u) >= floor and overlap >= 0.9)
+    return {"verified": verified, "static_non_us_rows": len(static),
+            "api_non_us_rows": len(api), "m3u_non_us_rows": len(m3u),
+            "api_names_found_in_m3u_fraction": round(overlap, 4)}
+
+
 def unmatched_guide_ids(by_id, rows, protected_ids, live_inventory_complete):
     """Only prune canonical IDs with no known playlist identity.
 
@@ -589,6 +608,7 @@ def unmatched_guide_ids(by_id, rows, protected_ids, live_inventory_complete):
     protected = {str(x).strip().casefold() for x in protected_ids if x}
     for row in rows:
         names.update(keys(str(row.get("name") or "")))
+        names.update(keys(str(row.get("tvg_name") or "")))
         pid = str(row.get("epg_channel_id") or "").strip()
         if id_valid(pid):
             protected.add(pid.casefold())
@@ -1213,10 +1233,17 @@ def build() -> dict:
         # A current full playlist inventory is a prerequisite for pruning.
         # Keep the older inventory as a conservative extra safeguard; partial
         # provider responses must not remove channels.
-        static_count = sum(bool(r.get("name")) and not str(r["name"]).startswith("##")
-                           for r in original_inventory)
+        static_count = len(scoped_inventory(full_inventory))
         live_count = len(live_inventory)
-        live_complete = bool(xtream_url and static_count and live_count >= max(100, static_count * 0.8))
+        m3u_inventory = []
+        if xtream_url:
+            try:
+                m3u_inventory = fetch_m3u_inventory(xtream_url)
+            except RuntimeError:
+                logging.warning("Independent M3U inventory unavailable; no canonical IDs pruned")
+        inventory_check = inventory_verification(full_inventory, live_inventory, m3u_inventory)
+        live_complete = bool(xtream_url and inventory_check["verified"])
+        logging.info("Playlist scope verification: %s", json.dumps(inventory_check))
         protected_ids = set(retained_provider_ids) | set(aliases) | {
             ch.id for ch in aliases.values()
         } | {ch.id for ch in public_real.values()} | {
@@ -1238,13 +1265,14 @@ def build() -> dict:
             live_complete = False
         removable = unmatched_guide_ids(
             by_id, full_inventory + input_rows + placeholder_rows +
-            [r for r in live_inventory if not excluded_us_row(r)],
+            scoped_inventory(live_inventory) + scoped_inventory(m3u_inventory),
             protected_ids, live_complete)
         logging.info("Playlist pruning: live=%d static=%d verified=%s candidates=%d",
                      live_count, static_count, live_complete, len(removable))
         compaction = compact_xmltv(temporary_out, remove_ids=removable,
                                    history_cutoff=datetime.now(timezone.utc) - timedelta(days=3))
         compaction["live_inventory_verified"] = live_complete
+        compaction["inventory_scope_verification"] = inventory_check
         compaction["live_inventory_rows"] = live_count
         compaction["unmatched_candidate_ids"] = len(removable)
         if compaction["applied"]:
