@@ -1,0 +1,190 @@
+name: DE-GR Anbieter-EPG Lücken analysieren
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/audit-provider-gaps.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Anbieter und alternative Quellen vergleichen
+        env:
+          XTREAM_M3U_URL: ${{ secrets.XTREAM_M3U_URL }}
+        run: |
+          python - <<'PY'
+          import json, os, tempfile, gzip, re
+          from collections import Counter, defaultdict
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from xml.etree import ElementTree as ET
+          from build import clean_name, id_valid
+          from provider_epg import fetch_provider_xmltv, open_provider
+          from audit_de_gr import timestamp, GENERIC
+
+          now = datetime.now(timezone.utc)
+          end = now + timedelta(hours=48)
+          generic = {clean_name(s) for s in GENERIC} | {
+              clean_name(s) for s in ('No programme information', 'No program information',
+              'No schedule', 'Keine Programmdaten', 'Keine EPG Daten', 'Keine Sendungsinformationen',
+              'Programm folgt', 'Δεν υπάρχουν πληροφορίες', 'Χωρίς πρόγραμμα', 'Δεν υπάρχει πρόγραμμα',
+              'Coming soon', 'Live TV', 'TV Programme', 'Programm', 'N/A', 'Unknown')
+          }
+
+          def download(url, dest, limit):
+              with urlopen(Request(url, headers={'User-Agent':'EPG-gap-audit/1.0'}), timeout=40) as r, dest.open('wb') as out:
+                  total = 0
+                  while chunk := r.read(256 * 1024):
+                      total += len(chunk)
+                      if total > limit:
+                          raise ValueError('size limit')
+                      out.write(chunk)
+
+          def scan(path, wanted=None, extra_names=None):
+              names, counts, fresh = defaultdict(set), Counter(), Counter()
+              current = Counter()
+              channels = set()
+              with path.open('rb') as head:
+                  zipped = head.read(2) == b'\x1f\x8b'
+              def iterate():
+                  return gzip.open(path,'rb') if zipped else path.open('rb')
+              # Two passes: valid even when channel declarations follow programmes.
+              with iterate() as f:
+                  root = None
+                  for event, node in ET.iterparse(f, events=('start','end')):
+                      if root is None:
+                          root = node
+                          if root.tag != 'tv':
+                              raise ValueError('not XMLTV')
+                      if event != 'end':
+                          continue
+                      if node.tag == 'channel':
+                          cid = (node.get('id') or '').strip().casefold()
+                          if cid and (wanted is None or cid in wanted):
+                              channels.add(cid)
+                              names[cid].update(clean_name(n.text or '') for n in node.findall('display-name'))
+                      if node.tag in ('programme','channel'):
+                          root.clear()
+              with iterate() as f:
+                  root = None
+                  for event, node in ET.iterparse(f, events=('start','end')):
+                      if root is None:
+                          root = node
+                      if event != 'end':
+                          continue
+                      if node.tag == 'programme':
+                          cid = (node.get('channel') or '').strip().casefold()
+                          if cid and (wanted is None or cid in wanted):
+                              counts[cid] += 1
+                              start, stop = timestamp(node.get('start')), timestamp(node.get('stop'))
+                              title = clean_name(node.findtext('title') or '')
+                              if (start and stop and start < stop and stop > now and start < end
+                                  and title not in generic and title not in names[cid]
+                                  and title not in (extra_names or {}).get(cid,set())):
+                                  fresh[cid] += 1
+                                  if start <= now < stop:
+                                      current[cid] += 1
+                      if node.tag in ('programme','channel'):
+                          root.clear()
+              return channels, names, counts, fresh, current
+
+          with tempfile.TemporaryDirectory() as tmp:
+              folder = Path(tmp)
+              dashboard_path = folder / 'dashboard.json'
+              download('https://malakinho.github.io/tivimate-epg/dashboard.json',dashboard_path,20*1024*1024)
+              dashboard = json.loads(dashboard_path.read_text(encoding='utf-8'))
+              generated = datetime.fromisoformat(dashboard['generated_at'])
+              if now - generated > timedelta(hours=24):
+                  raise RuntimeError('Published dashboard older than 24h')
+              rows = [r for r in dashboard['rows'] if r[6] in ('DE','GR') and r[7]=='Sender']
+              if not rows:
+                  raise RuntimeError('No DE/GR inventory')
+              wanted = {r[3].strip().casefold() for r in rows if id_valid(r[3])}
+              names_by_id = defaultdict(set)
+              for r in rows:
+                  if id_valid(r[3]):
+                      names_by_id[r[3].strip().casefold()].add(clean_name(r[0]))
+              secret = os.environ.get('XTREAM_M3U_URL','')
+              if not secret:
+                  raise RuntimeError('Provider configuration unavailable')
+              provider_path = fetch_provider_xmltv(secret,folder)
+              channels, names, counts, fresh, current = scan(provider_path,wanted,names_by_id)
+              # A suspicious empty or incomplete response must not be interpreted as missing coverage.
+              if not channels and not counts:
+                  raise RuntimeError('No requested provider IDs found; cannot validate provider guide')
+              gaps, stats = [], defaultdict(Counter)
+              for name, cat, catid, provider, xmlid, status, market, kind, *_ in rows:
+                  pid = provider.strip().casefold()
+                  state = ('no_provider_id' if not id_valid(provider) else
+                           'fresh_programmes' if fresh[pid] else
+                           'entries_but_no_fresh_real_programmes' if counts[pid] else
+                           'id_without_entries' if pid in channels else 'id_absent_from_provider_xmltv')
+                  stats[market][state] += 1
+                  if state == 'fresh_programmes' and current[pid]:
+                      stats[market]['with_current_programme'] += 1
+                  if state != 'fresh_programmes' and status != 'programm':
+                      gaps.append({'name':name,'category_id':catid,'market':market,'provider_id':provider,
+                                   'provider_status':state,'merged_status':status,'candidates':[]})
+                  elif state != 'fresh_programmes' and status == 'programm':
+                      stats[market]['provider_gap_already_covered_by_merged_guide'] += 1
+
+              # Candidate-only sources; no programme content is copied or published.
+              sources = [
+                  ('DE-EPGSHARE','DE','https://epgshare01.online/epgshare01/epg_ripper_DE1.xml.gz'),
+                  ('GR-EPGSHARE','GR','https://epgshare01.online/epgshare01/epg_ripper_GR1.xml.gz'),
+                  ('DE-OPENEPG','DE','https://www.open-epg.com/files/germany.xml.gz'),
+                  ('GR-OPENEPG','GR','https://www.open-epg.com/files/greece.xml.gz'),
+                  ('DE-EPGPW','DE','https://epg.pw/xmltv/epg_DE.xml.gz'),
+                  ('GR-EPGPW','GR','https://epg.pw/xmltv/epg_GR.xml.gz'),
+              ]
+              results = {}
+              for label, market, url in sources:
+                  try:
+                      dest = folder / (label+'.xml')
+                      download(url,dest,75*1024*1024)
+                      _, alt_names, _, alt_fresh, _ = scan(dest)
+                      index = defaultdict(set)
+                      for cid, keys in alt_names.items():
+                          if alt_fresh[cid]:
+                              for key in keys:
+                                  if len(key)>=3:
+                                      index[key].add(cid)
+                      matches = 0
+                      for gap in gaps:
+                          if gap['market'] != market:
+                              continue
+                          ids = index.get(clean_name(gap['name']),set())
+                          direct = gap['provider_id'].strip().casefold()
+                          if len(ids)==1 and (not alt_fresh[direct] or direct in ids):
+                              cid = next(iter(ids))
+                              gap['candidates'].append({'source':label,'source_id_casefolded':cid,
+                                                        'fresh_programme_count':alt_fresh[cid]})
+                              matches += 1
+                      results[label] = {'status':'ok' if alt_fresh else 'no_fresh_data',
+                                        'channels_with_fresh_programmes':len(alt_fresh),'candidate_rows':matches}
+                  except Exception as exc:
+                      results[label] = {'status':'failed','error_type':type(exc).__name__}
+              report = {'checked_utc':now.isoformat(),'dashboard_generated_at':dashboard['generated_at'],
+                        'inventory_note':'Published inventory snapshot; not a new playlist fetch. Counts include quality variants.',
+                        'provider_counts':{k:dict(v) for k,v in stats.items()},
+                        'sources':results,'uncovered_rows':len(gaps),
+                        'rows_with_candidates':sum(bool(g['candidates']) for g in gaps),'gaps':gaps,
+                        'limitations':'Fresh non-generic titles are a heuristic, not verified schedule accuracy. Merged coverage is dashboard classification. Candidate identity and usage rights require review.'}
+              Path('audit-report').mkdir(exist_ok=True)
+              Path('audit-report/provider-gaps.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+              print(json.dumps({k:v for k,v in report.items() if k!='gaps'},ensure_ascii=False,indent=2))
+          PY
+      - name: Analysebericht sichern
+        uses: actions/upload-artifact@v4
+        with:
+          name: de-gr-provider-gaps
+          path: audit-report/provider-gaps.json
+          retention-days: 7
