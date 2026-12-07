@@ -22,7 +22,7 @@ import time
 import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree as ET
@@ -62,9 +62,28 @@ SOURCES = [
     ("PL-IPTV", "PL", "https://iptv-epg.org/files/epg-pl.xml.gz"),
     ("HR-IPTV", "HR", "https://iptv-epg.org/files/epg-hr.xml.gz"),
     ("NL-IPTV", "NL", "https://iptv-epg.org/files/epg-nl.xml.gz"),
+    # Narrow supplements from the DE/GR gap audit, not whole country feeds.
+    ("DE-OPENEPG-GAPS", "DE", "https://www.open-epg.com/files/germany.xml.gz"),
+    ("GR-EPGSHARE-GAPS", "GR", "https://epgshare01.online/epgshare01/epg_ripper_GR1.xml.gz"),
 ]
+# Only these explicitly audited playlist rows are eligible, and only without
+# a valid provider ID. Never reuse an ID or replace a normal source match.
+GAP_TARGETS = {
+    "PRIME: MOTORVISION DE ᴿᴬᵂ": ("DE-OPENEPG-GAPS", "motorvisiontv.de"),
+    "PRIME: NAUTICAL CHANNEL DE ᴿᴬᵂ": ("DE-OPENEPG-GAPS", "nauticalchannel.de"),
+    "PRIME: SILVERLINE TV DE ᴿᴬᵂ": ("DE-OPENEPG-GAPS", "silverlinetv.de"),
+    "JOYN: DF1-DE-HD ᴿᴬᵂ": ("DE-OPENEPG-GAPS", "df1.de"),
+    "JOYN: FREE COMEDY DE ᴿᴬᵂ": ("DE-OPENEPG-GAPS", "freecomedy.de"),
+    "JOYN: HIMMLISCHES KINO DE ᴿᴬᵂ": ("DE-OPENEPG-GAPS", "himmlischeskino.de"),
+    "GR: STAR KENTRIKIS ELLADOS ᴴᴰ": ("GR-EPGSHARE-GAPS", "star.kentrikis.ellados.gr"),
+    "GR: MAGENTA SERIES MARATHON ᵁᴴᴰ ◉": ("GR-EPGSHARE-GAPS", "magenta.series.marathon.gr"),
+    "GR: MAGENTA SERIES": ("GR-EPGSHARE-GAPS", "magenta.series.hd.gr"),
+    "GR: MAGENTA SERIES HD": ("GR-EPGSHARE-GAPS", "magenta.series.hd.gr"),
+}
+GAP_SOURCE_LABELS = {"DE-OPENEPG-GAPS", "GR-EPGSHARE-GAPS"}
+
 EXTRA_FEED_LABELS = {"DE-FREEEPG", "GR-FREEEPG", "DE-XMLTVLIVE", "GR-XMLTVLIVE",
-                     "FR-IPTV", "IT-IPTV", "PL-IPTV", "HR-IPTV", "NL-IPTV"}
+                     "FR-IPTV", "IT-IPTV", "PL-IPTV", "HR-IPTV", "NL-IPTV"} | GAP_SOURCE_LABELS
 SELECTIVE_COUNTRY_FEEDS = {"FR-IPTV", "IT-IPTV", "PL-IPTV", "HR-IPTV", "NL-IPTV"}
 # These are design hints only. Do not infer the actual licence for TV metadata.
 MAX_DOWNLOAD = 180 * 1024 * 1024
@@ -283,9 +302,55 @@ def feed_normalized_names(names, market: str) -> frozenset[str]:
     return frozenset(keys)
 
 
-def inspect_feed(feed: Feed, idx: int) -> dict[str, Channel]:
+def gap_timestamp(value):
+    for fmt in ("%Y%m%d%H%M%S %z", "%Y%m%d%H%M%S"):
+        try:
+            result = datetime.strptime(str(value or "").strip(), fmt)
+            return result if result.tzinfo else result.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return None
+
+
+def genuine_gap_programme(elem, channel, now):
+    """Only factual, current/next-48h schedule entries for audited gap feeds."""
+    start, stop = gap_timestamp(elem.get("start")), gap_timestamp(elem.get("stop"))
+    title = clean_name(elem.findtext("title") or "")
+    generic = {clean_name(s) for s in (
+        "", "No information", "No programme", "No program", "No EPG",
+        "No data", "No schedule", "No programme information", "No program information",
+        "Keine Information", "Keine Programminformation", "Keine Programmdaten",
+        "Keine EPG Daten", "Keine Sendungsinformationen", "Programm nicht verfügbar",
+        "Programm folgt", "Off air", "TBA", "To be announced", "Dummy",
+        "Placeholder", "Coming soon", "Live TV", "TV Programme", "Programm", "N/A",
+        "Unknown", "Δεν υπάρχουν πληροφορίες", "Χωρίς πρόγραμμα", "Δεν υπάρχει πρόγραμμα")}
+    return bool(start and stop and start < stop and stop > now
+                and start < now + timedelta(hours=48)
+                and title not in generic and title not in channel.norm_names
+                and title not in {clean_name(n) for n in channel.names})
+
+
+def gap_programme_element(elem):
+    """Avoid copying third-party descriptions, artwork, URLs and extra metadata."""
+    out = ET.Element("programme", {k: elem.get(k) for k in ("channel", "start", "stop")})
+    title = elem.find("title")
+    child = ET.SubElement(out, "title")
+    child.text = title.text if title is not None else ""
+    if title is not None and title.get("lang"):
+        child.set("lang", title.get("lang"))
+    return out
+
+
+def inspect_feed(feed: Feed, idx: int, gap_now=None) -> dict[str, Channel]:
     channels: dict[str, Channel] = {}
     counts: Counter[str] = Counter()
+    targeted = feed.label in GAP_SOURCE_LABELS
+    expected = defaultdict(set)
+    if targeted:
+        gap_now = gap_now or datetime.now(timezone.utc)
+        for label, (source, cid) in GAP_TARGETS.items():
+            if source == feed.label:
+                expected[cid].add(clean_name(label))
     with open_xml(feed.path) as file:
         parser = ET.iterparse(file, events=("start", "end"))
         root = None
@@ -297,11 +362,20 @@ def inspect_feed(feed: Feed, idx: int) -> dict[str, Channel]:
                     xml_id = elem.get("id", "").strip()
                     names = tuple((n.text or "").strip() for n in elem.findall("display-name") if (n.text or "").strip())
                     if xml_id and names:
-                        channels[xml_id] = Channel(idx, xml_id, copy.deepcopy(elem), names,
-                                                   feed_normalized_names(names, feed.market))
+                        keys = feed_normalized_names(names, feed.market)
+                        if not targeted:
+                            channels[xml_id] = Channel(idx, xml_id, copy.deepcopy(elem), names, keys)
+                        else:
+                            verified = keys & expected.get(xml_id.casefold(), set())
+                            if verified:
+                                channel = ET.Element("channel", {"id": xml_id})
+                                for name in names:
+                                    ET.SubElement(channel, "display-name").text = name
+                                channels[xml_id] = Channel(idx, xml_id, channel, names, frozenset(verified))
                 elif elem.tag == "programme":
                     cid = elem.get("channel", "")
-                    if cid:
+                    if cid and (not targeted or
+                                (cid in channels and genuine_gap_programme(elem, channels[cid], gap_now))):
                         counts[cid] += 1
                 # XMLTV uses channels before programme; do not let the tree grow with programmes.
                 if elem.tag in {"channel", "programme"} and root is not None:
@@ -311,6 +385,47 @@ def inspect_feed(feed: Feed, idx: int) -> dict[str, Channel]:
     logging.info("%s: %s channels, %s with schedule, %s programmes", feed.label, len(channels),
                  sum(bool(ch.programmes) for ch in channels.values()), sum(counts.values()))
     return channels
+
+
+def add_targeted_gap_aliases(input_rows, feeds, per_feed, by_id, aliases,
+                             display_aliases, retained_provider_ids):
+    """Fill explicitly audited gaps without altering any established alias or ID."""
+    candidates = {}
+    duplicates = set()
+    for feed, channels in zip(feeds, per_feed):
+        if feed.label not in GAP_SOURCE_LABELS:
+            continue
+        for channel in channels.values():
+            if channel.programmes > 0:
+                key = (feed.label, channel.id.casefold())
+                if key in candidates:
+                    duplicates.add(key)
+                candidates[key] = channel
+    selected = {}
+    added = 0
+    existing_aliases = {aid.casefold() for aid in aliases}
+    for row in input_rows:
+        label = (row.get("name") or "").strip()
+        target = GAP_TARGETS.get(label)
+        if target is None or target in duplicates or id_valid(str(row.get("epg_channel_id") or "")):
+            continue
+        channel = candidates.get(target)
+        if channel is None or clean_name(label) not in channel.norm_names:
+            continue
+        key = channel.id.casefold()
+        alias = "personal." + hashlib.sha256(label.encode("utf-8")).hexdigest()[:16]
+        if (key in retained_provider_ids or key in existing_aliases
+                or alias.casefold() in existing_aliases or alias.casefold() in by_id):
+            continue
+        if key in by_id and selected.get(key) is not channel:
+            continue
+        selected[key] = channel
+        by_id[key] = channel
+        aliases[alias] = channel
+        display_aliases[alias].add(label)
+        existing_aliases.add(alias.casefold())
+        added += 1
+    return added
 
 
 def winner_score(channel: Channel, feeds: list[Feed]) -> tuple[int, int]:
@@ -569,9 +684,10 @@ def build() -> dict:
 
         per_feed = []
         working_feeds = []
+        gap_now = datetime.now(timezone.utc)
         for feed in feeds:
             try:
-                channels = inspect_feed(feed, len(working_feeds))
+                channels = inspect_feed(feed, len(working_feeds), gap_now=gap_now)
                 programme_count = sum(ch.programmes for ch in channels.values())
                 if not programme_count and feed.label in EXTRA_FEED_LABELS:
                     mark_source(source_report, feed.label, "empty", "no_programmes",
@@ -608,7 +724,7 @@ def build() -> dict:
         by_id: dict[str, Channel] = {}
         for feed_channels in per_feed:
             for ch in feed_channels.values():
-                if ch.programmes <= 0:
+                if ch.programmes <= 0 or feeds[ch.feed].label in GAP_SOURCE_LABELS:
                     continue
                 if (ch.id.casefold().endswith((".us", ".usa"))
                         and ch.id.casefold() not in retained_provider_ids):
@@ -733,6 +849,9 @@ def build() -> dict:
                 metrics["alias_conflicts_skipped"] += 1
         # Source IDs with different case may collide with a user alias; do not emit duplicates.
         aliases = {key: value for key, value in aliases.items() if key.casefold() not in by_id}
+        metrics["targeted_gap_matches"] = add_targeted_gap_aliases(
+            input_rows, feeds, per_feed, by_id, aliases, display_aliases, retained_provider_ids)
+        logging.info("Targeted gap matches: %d", metrics["targeted_gap_matches"])
         target_aliases: defaultdict[tuple[int, str], list[str]] = defaultdict(list)
         for alias, ch in aliases.items():
             target_aliases[(ch.feed, ch.id)].append(alias)
@@ -853,6 +972,13 @@ def build() -> dict:
                             elif event == "end" and elem.tag == "programme":
                                 original = elem.get("channel", "")
                                 if original in targets:
+                                    if feed.label in GAP_SOURCE_LABELS:
+                                        ch = by_id.get(original.casefold())
+                                        if ch is None or not genuine_gap_programme(elem, ch, gap_now):
+                                            if root is not None:
+                                                root.clear()
+                                            continue
+                                        elem = gap_programme_element(elem)
                                     zipout.write(ET.tostring(elem, encoding="utf-8"))
                                     zipout.write(b"\n")
                                     total_programmes += 1

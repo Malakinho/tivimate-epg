@@ -8,7 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
-from build import clean_name, id_valid, market_of
+from build import (clean_name, id_valid, market_of, Feed, inspect_feed,
+                   add_targeted_gap_aliases, gap_programme_element)
 from dashboard_data import make_dashboard
 from name_matching import compact_index
 from provider_epg import emit_provider_programmes
@@ -267,6 +268,58 @@ class RealEpgPriorityTests(unittest.TestCase):
                              ("named.static.unknown", "platzhalter"))
             self.assertEqual(report["counts"]["programm"], 1)
             self.assertEqual(report["counts"]["platzhalter"], 1)
+
+
+class TargetedGapTests(unittest.TestCase):
+    def test_only_audited_fresh_entries_and_no_provider_override(self):
+        from datetime import datetime, timezone
+        import hashlib
+        now = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
+        name = "JOYN: DF1-DE-HD ᴿᴬᵂ"
+        doc = (
+            '<tv><channel id="DF1.de"><display-name>DF1 DE</display-name></channel>'
+            '<channel id="unrelated.de"><display-name>Unrelated</display-name></channel>'
+            '<programme channel="DF1.de" start="20261207120000 +0000" stop="20261207130000 +0000">'
+            '<title>Actual show</title><desc>Do not copy</desc></programme>'
+            '<programme channel="DF1.de" start="20261207130000 +0000" stop="20261207140000 +0000">'
+            '<title>No EPG</title></programme>'
+            '<programme channel="DF1.de" start="20261206120000 +0000" stop="20261206130000 +0000">'
+            '<title>Yesterday</title></programme>'
+            '<programme channel="unrelated.de" start="20261207120000 +0000" stop="20261207130000 +0000">'
+            '<title>Other show</title></programme></tv>')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "feed.xml"
+            path.write_text(doc, encoding="utf-8")
+            feed = Feed("DE-OPENEPG-GAPS", "DE", "test", path)
+            channels = inspect_feed(feed, 0, gap_now=now)
+            self.assertEqual(set(channels), {"DF1.de"})
+            self.assertEqual(channels["DF1.de"].programmes, 1)
+            alias = "personal." + hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+            row = {"name": name, "epg_channel_id": ""}
+            for rows, protected in (([row], {"df1.de"}),
+                                    ([dict(row, epg_channel_id="provider.de")], set())):
+                self.assertEqual(add_targeted_gap_aliases(
+                    rows, [feed], [channels], {}, {}, defaultdict(set), protected), 0)
+            by_id, aliases, display = {}, {}, defaultdict(set)
+            self.assertEqual(add_targeted_gap_aliases(
+                [row], [feed], [channels], by_id, aliases, display, set()), 1)
+            self.assertIs(aliases[alias], channels["DF1.de"])
+            self.assertEqual(add_targeted_gap_aliases(
+                [row], [feed], [channels], by_id, aliases, display, set()), 0)
+            self.assertIsNone(gap_programme_element(
+                ET.fromstring(doc).find("programme")).find("desc"))
+            inv = Path(tmp) / "inventory.csv"
+            out = Path(tmp) / "dashboard.json"
+            with inv.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=["name", "category_id", "epg_channel_id"])
+                writer.writeheader()
+                writer.writerow(dict(row, category_id="1357"))
+            report = make_dashboard(
+                inventory_path=inv, output_path=out, ppv_rows=[], always_on_rows=[], named_rows=[],
+                by_id=by_id, by_name={}, aliases=aliases, feeds=[feed],
+                clean_name=clean_name, market_of=market_of, best=lambda *a: None,
+                id_valid=id_valid, live_ppv=False)
+            self.assertEqual(report["rows"][0][4:6], [alias, "programm"])
 
 
 if __name__ == "__main__":
