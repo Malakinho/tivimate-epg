@@ -1,0 +1,190 @@
+name: EPG Dateigröße und Qualitätsreserven analysieren
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/audit-size.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Veröffentlichte EPG verlustfrei untersuchen
+        run: |
+          python - <<'PY'
+          import csv, gzip, json, re, tempfile, zlib
+          from collections import Counter
+          from datetime import datetime, timedelta, timezone
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from xml.etree import ElementTree as ET
+          from build import clean_name, id_valid, excluded_us_row, greek_rebrand_names
+          from audit_de_gr import timestamp
+
+          now = datetime.now(timezone.utc)
+          base = 'https://malakinho.github.io/tivimate-epg/'
+          def fetch(relative, target, limit):
+              try:
+                  with urlopen(Request(base + relative, headers={'User-Agent':'EPG-size-audit/1.0'}), timeout=80) as r, target.open('wb') as f:
+                      size = 0
+                      while chunk := r.read(256 * 1024):
+                          size += len(chunk)
+                          if size > limit:
+                              raise ValueError('Size limit exceeded')
+                          f.write(chunk)
+              except Exception:
+                  raise RuntimeError('Published EPG or dashboard unavailable') from None
+
+          def keys(name):
+              key = clean_name(name)
+              if not key:
+                  return set()
+              return {k.replace(' ','') for k in {key} | greek_rebrand_names(key)}
+
+          # Size simulation: all variants use the same compression settings.
+          # Only counters are retained; no alternative EPG is published.
+          class Size:
+              def __init__(self):
+                  self.z = zlib.compressobj(6, zlib.DEFLATED, 31)
+                  self.xml = self.gz = self.programmes = self.channels = 0
+              def add(self, data, kind=''):
+                  self.xml += len(data)
+                  self.gz += len(self.z.compress(data))
+                  self.programmes += kind == 'programme'
+                  self.channels += kind == 'channel'
+              def finish(self):
+                  self.gz += len(self.z.flush())
+                  return {'xml_bytes':self.xml, 'gzip_bytes_level6':self.gz,
+                          'programmes':self.programmes,'channels':self.channels}
+
+          with tempfile.TemporaryDirectory() as tmp:
+              folder = Path(tmp)
+              registry = json.loads(Path('data/friends.json').read_text(encoding='utf-8'))
+              friend = next((f for f in registry['friends'] if f.get('active')), None)
+              if not friend or not re.fullmatch(r'[A-Za-z0-9_-]{30,120}',friend['token']):
+                  raise RuntimeError('No valid active EPG link')
+              path, dash = folder/'guide.gz', folder/'dashboard.json'
+              fetch('epg/'+friend['token']+'/epg.xml.gz',path,180*1024*1024)
+              fetch('dashboard.json',dash,20*1024*1024)
+              dashboard = json.loads(dash.read_text(encoding='utf-8'))
+              rows = dashboard['rows']
+              if not rows:
+                  raise RuntimeError('Empty published dashboard')
+              protected_ids, protected_names = set(), set()
+              for row in rows:
+                  name, _, _, provider, xmlid, *_ = row
+                  protected_names.update(keys(name))
+                  protected_ids.update(s.strip().casefold() for s in (provider,xmlid) if id_valid(s))
+              for filename in ('data/inventory.csv','data/channels.csv'):
+                  with open(filename,encoding='utf-8-sig',newline='') as f:
+                      for row in csv.DictReader(f):
+                          if excluded_us_row(row):
+                              continue
+                          protected_names.update(keys(row.get('name') or ''))
+                          pid = row.get('epg_channel_id') or ''
+                          if id_valid(pid):
+                              protected_ids.add(pid.strip().casefold())
+
+              # Preserve all synthetic aliases and placeholder IDs, including
+              # old manual mappings. Unknown canonical IDs are candidates only.
+              protected, metadata = set(), Counter()
+              channel_names = {}
+              scenarios = {s:Size() for s in ('baseline','unmatched_channels_excluded',
+                             'past_14_days','past_7_days','past_3_days','past_1_day',
+                             'without_optional_metadata','unmatched_and_past_7_days')}
+              history, placeholders = Counter(), Counter()
+              optional = {'credits','icon','image','url','review','star-rating','video',
+                          'audio','subtitles','keyword'}
+              # First pass reads channel names; tolerate any XMLTV element order.
+              with gzip.open(path,'rb') as raw:
+                  root = None
+                  for event,e in ET.iterparse(raw,events=('start','end')):
+                      if root is None:
+                          root = e
+                          if root.tag != 'tv':
+                              raise ValueError('Invalid XMLTV')
+                      if event == 'end' and e.tag == 'channel':
+                          cid = (e.get('id') or '').strip().casefold()
+                          nk = set()
+                          for n in e.findall('display-name'):
+                              nk.update(keys(n.text or ''))
+                          channel_names[cid] = nk
+                          if (cid in protected_ids or nk & protected_names or
+                              cid.startswith(('personal.','always.','ppv.','named.'))):
+                              protected.add(cid)
+                      if event == 'end' and e.tag in ('channel','programme'):
+                          root.clear()
+              unknown = set(channel_names) - protected
+              def write_all(data):
+                  for s in scenarios.values():
+                      s.add(data)
+              write_all(b'<?xml version="1.0" encoding="UTF-8"?>\n<tv>\n')
+              with gzip.open(path,'rb') as raw:
+                  root = None
+                  for event,e in ET.iterparse(raw,events=('start','end')):
+                      if root is None:
+                          root = e
+                      if event != 'end' or e.tag not in ('channel','programme'):
+                          continue
+                      kind = e.tag
+                      cid = (e.get('id' if kind=='channel' else 'channel') or '').strip().casefold()
+                      e.tail = None
+                      data = ET.tostring(e,encoding='utf-8')+b'\n'
+                      stop = timestamp(e.get('stop')) if kind == 'programme' else None
+                      is_unknown = cid in unknown
+                      scenarios['baseline'].add(data,kind)
+                      if not is_unknown:
+                          scenarios['unmatched_channels_excluded'].add(data,kind)
+                      for days in (14,7,3,1):
+                          keep = stop is None or stop >= now-timedelta(days=days)
+                          if keep:
+                              scenarios['past_'+str(days)+('_day' if days==1 else '_days')].add(data,kind)
+                          elif kind == 'programme':
+                              history['older_than_'+str(days)+'d'] += 1
+                      if not is_unknown and (stop is None or stop >= now-timedelta(days=7)):
+                          scenarios['unmatched_and_past_7_days'].add(data,kind)
+                      if kind == 'programme':
+                          if stop is None:
+                              history['unknown_stop_preserved'] += 1
+                          elif stop < now:
+                              history['ended'] += 1
+                          if cid.startswith(('always.','ppv.','named.')):
+                              title = keys(e.findtext('title') or '')
+                              if title and title & channel_names.get(cid,set()):
+                                  placeholders['name_only_entries'] += 1
+                                  placeholders['ended_name_only_entries'] += bool(stop and stop < now)
+                          for child in list(e):
+                              metadata[child.tag] += len(ET.tostring(child,encoding='utf-8'))
+                              if child.tag in optional:
+                                  e.remove(child)
+                      scenarios['without_optional_metadata'].add(ET.tostring(e,encoding='utf-8')+b'\n',kind)
+                      root.clear()
+              write_all(b'</tv>\n')
+              sizes = {k:v.finish() for k,v in scenarios.items()}
+              reference = sizes['baseline']
+              for s in sizes.values():
+                  s['gzip_savings_percent'] = round(100*(1-s['gzip_bytes_level6']/reference['gzip_bytes_level6']),2)
+                  s['xml_savings_percent'] = round(100*(1-s['xml_bytes']/reference['xml_bytes']),2)
+              report = {'checked_utc':now.isoformat(),'dashboard_generated_at':dashboard['generated_at'],
+                        'actual_published_gzip_bytes':path.stat().st_size,
+                        'protected_unique_ids':len(protected),'unmatched_candidate_unique_ids':len(unknown),
+                        'history':dict(history),'placeholders':dict(placeholders),
+                        'programme_metadata_xml_bytes':dict(metadata.most_common()),
+                        'scenarios':sizes,'mode':'read-only; no output, links or settings changed',
+                        'limitations':'Unmatched IDs may be manually assigned or used by other playlists. History removal may harm catch-up. Optional metadata removal changes visible information. Simulated gzip sizes use level 6, not production level 9.'}
+              Path('audit-report').mkdir(exist_ok=True)
+              Path('audit-report/size.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
+              print(json.dumps(report,indent=2))
+          PY
+      - name: Größenanalyse sichern
+        uses: actions/upload-artifact@v4
+        with:
+          name: epg-size-audit
+          path: audit-report/size.json
+          retention-days: 7
