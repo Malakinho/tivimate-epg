@@ -134,9 +134,11 @@ def make_dashboard(*, inventory_path: Path, output_path: Path, ppv_rows,
         # name index. Report only an actually emitted, row-specific alias.
         own_alias = "personal." + hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
         targeted = aliases.get(own_alias) if not id_valid(provider_id) else None
-        if (targeted is not None and targeted.programmes > 0
-                and feeds[targeted.feed].label in {"DE-OPENEPG-GAPS", "GR-EPGSHARE-GAPS"}
-                and feeds[targeted.feed].market == market and norm in targeted.norm_names):
+        targeted_feed = getattr(targeted, "feed", -1)
+        if (targeted is not None and 0 <= targeted_feed < len(feeds)
+                and getattr(feeds[targeted_feed], "label", "") in {"DE-OPENEPG-GAPS", "GR-EPGSHARE-GAPS"}
+                and targeted.programmes > 0 and feeds[targeted_feed].market == market
+                and norm in targeted.norm_names):
             add(name, cat, category_id, provider_id, own_alias, "programm", market, kind)
             continue
         # A confirmed, exactly numbered TV variant can use the ordinary
