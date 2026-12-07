@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
 from build import (clean_name, id_valid, market_of, Feed, inspect_feed,
-                   add_targeted_gap_aliases, gap_programme_element)
+                   add_targeted_gap_aliases, gap_programme_element, compact_xmltv)
 from dashboard_data import make_dashboard
 from name_matching import compact_index
 from provider_epg import emit_provider_programmes
@@ -320,6 +320,34 @@ class TargetedGapTests(unittest.TestCase):
                 clean_name=clean_name, market_of=market_of, best=lambda *a: None,
                 id_valid=id_valid, live_ppv=False)
             self.assertEqual(report["rows"][0][4:6], [alias, "programm"])
+
+
+class LosslessCompactionTests(unittest.TestCase):
+    def test_exact_duplicates_only_and_preserve_ids_metadata(self):
+        import gzip
+        a = '<programme channel="a" start="20261207120000 +0000" stop="20261207130000 +0000"><title>Show</title><desc>Full description</desc></programme>'
+        b = a.replace('channel="a"', 'channel="b"')
+        c = a.replace('Full description', 'Different description')
+        d = a.replace('20261207120000', '20261207110000')
+        original = ('<tv generator-info-name="test"><channel id="a"><display-name>A</display-name></channel>'
+                    '<channel id="b"><display-name>B</display-name></channel>' +
+                    a * 100 + b + c + d + '</tv>')
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "epg.xml.gz"
+            with gzip.open(path, "wb", compresslevel=6) as out:
+                out.write(original.encode())
+            stats = compact_xmltv(path)
+            self.assertTrue(stats["applied"])
+            self.assertEqual(stats["exact_duplicate_programmes_removed"], 99)
+            self.assertLess(stats["compressed_bytes_after"], stats["compressed_bytes_before"])
+            with gzip.open(path, "rb") as source:
+                result = ET.parse(source).getroot()
+            self.assertEqual(result.get("generator-info-name"), "test")
+            self.assertEqual([x.get("id") for x in result.findall("channel")], ["a", "b"])
+            self.assertEqual(len(result.findall("programme")), 4)
+            self.assertEqual(
+                {ET.tostring(x) .strip() for x in result.findall("programme")},
+                {ET.tostring(ET.fromstring(x)).strip() for x in (a, b, c, d)})
 
 
 if __name__ == "__main__":

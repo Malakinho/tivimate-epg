@@ -572,6 +572,105 @@ def extend_always_on_categories(always_on_rows: list[dict], input_rows: list[dic
     return result
 
 
+def compact_xmltv(path: Path) -> dict:
+    """Lossless guide cleanup: keep all distinct records and all channel IDs.
+
+    Deduplicate only byte-identical XML programme elements (including their
+    destination channel, times and complete metadata). Never merge different
+    IDs, competing entries, distinct descriptions or any time windows.
+    Preserve the old valid file if stronger compression does not reduce size.
+    """
+    before = path.stat().st_size
+    candidate = path.with_name(path.name + ".compact")
+    seen = set()
+    original_count = unique_count = channel_count = 0
+    original_xml_bytes = compact_xml_bytes = 0
+    try:
+        with gzip.open(path, "rb") as source, candidate.open("wb") as raw:
+            with gzip.GzipFile(fileobj=raw, mode="wb", filename="epg.xml", compresslevel=9, mtime=0) as out:
+                def write(data):
+                    nonlocal compact_xml_bytes
+                    out.write(data)
+                    compact_xml_bytes += len(data)
+
+                stack = []
+                for event, elem in ET.iterparse(source, events=("start", "end")):
+                    if event == "start":
+                        stack.append(elem)
+                        if len(stack) == 1:
+                            if elem.tag != "tv":
+                                raise ValueError("Invalid XMLTV root")
+                            root_copy = ET.Element(elem.tag, elem.attrib)
+                            root_text = ET.tostring(root_copy, encoding="utf-8")
+                            if not root_text.endswith(b" />"):
+                                raise ValueError("Cannot preserve XMLTV root")
+                            write(b'<?xml version="1.0" encoding="UTF-8"?>\n' + root_text[:-3] + b">\n")
+                        continue
+                    if len(stack) == 2:
+                        if elem.tag not in {"channel", "programme"}:
+                            raise ValueError("Unexpected XMLTV element")
+                        # Tail is separator whitespace between top-level records.
+                        # Do not touch any text/tail inside the record itself.
+                        if elem.tail and elem.tail.strip():
+                            raise ValueError("Unexpected XMLTV mixed root content")
+                        elem.tail = None
+                        data = ET.tostring(elem, encoding="utf-8")
+                        if elem.tag == "programme":
+                            original_count += 1
+                            # SHA-256 across the entire serialized record; same
+                            # title at another time or on another ID is distinct.
+                            digest = hashlib.sha256(data).digest()
+                            if digest not in seen:
+                                seen.add(digest)
+                                write(data + b"\n")
+                                unique_count += 1
+                        else:
+                            channel_count += 1
+                            write(data + b"\n")
+                        stack[0].remove(elem)
+                    elif len(stack) == 1:
+                        if elem.text and elem.text.strip():
+                            raise ValueError("Unexpected XMLTV root text")
+                        write(b"</tv>\n")
+                    stack.pop()
+
+        # Measure actual decompressed size of the original stream.
+        with gzip.open(path, "rb") as source:
+            while chunk := source.read(1024 * 1024):
+                original_xml_bytes += len(chunk)
+        after = candidate.stat().st_size
+        # Independently validate the optimized file before publishing.
+        actual_channels = actual_programmes = 0
+        with gzip.open(candidate, "rb") as source:
+            root = None
+            for event, elem in ET.iterparse(source, events=("start", "end")):
+                if root is None:
+                    root = elem
+                if event == "end" and elem.tag in {"channel", "programme"}:
+                    actual_channels += elem.tag == "channel"
+                    actual_programmes += elem.tag == "programme"
+                    root.clear()
+        if (actual_channels, actual_programmes) != (channel_count, unique_count):
+            raise ValueError("Compaction verification failed")
+        applied = after <= before and compact_xml_bytes <= original_xml_bytes
+        if applied:
+            candidate.replace(path)
+        result = {
+            "applied": applied,
+            "compressed_bytes_before": before,
+            "compressed_bytes_after": after if applied else before,
+            "xml_bytes_before": original_xml_bytes,
+            "xml_bytes_after": compact_xml_bytes if applied else original_xml_bytes,
+            "exact_duplicate_programmes_removed": original_count - unique_count if applied else 0,
+            "channels_preserved": channel_count,
+            "programme_entries_after": unique_count if applied else original_count,
+        }
+        logging.info("XMLTV lossless compaction: %s", json.dumps(result))
+        return result
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
 def build() -> dict:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     with DATA.open("r", encoding="utf-8-sig", newline="") as csvfile:
@@ -1020,9 +1119,10 @@ def build() -> dict:
         if total_programmes == 0:
             temporary_out.unlink(missing_ok=True)
             raise RuntimeError("No programmes written; old EPG kept.")
-        # The full parse also catches a malformed output before replacing the old guide.
-        with gzip.open(temporary_out, "rb") as f:
-            ET.parse(f)
+        # A streaming full parse and independent validation of compaction
+        # catch malformed XML before replacing the previously published guide.
+        compaction = compact_xmltv(temporary_out)
+        total_programmes = compaction["programme_entries_after"]
         temporary_out.replace(OUT_DIR / "epg.xml.gz")
         # Run only after a valid XMLTV was generated.
         active_friends = publish_personal_guides(OUT_DIR / "epg.xml.gz")
@@ -1041,6 +1141,7 @@ def build() -> dict:
             "legacy_public_epg_url_disabled": True,
             "custom_alias_channels": len(aliases),
             "programme_entries": total_programmes,
+            "lossless_compaction": compaction,
             "input_channels": len(input_rows),
             "ppv_placeholder_channels": len(ppv_rows),
             "provider_fallback_channels": len(provider_fallback_ids),
